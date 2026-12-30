@@ -4,22 +4,49 @@ Notes for coding agents. README.md is the user's documentation. This file covers
 
 ## What this is
 
-`timelapse` is a Python 3.14 CLI (Typer and Rich) that turns long 4K camera recordings into time-lapses on two Intel Arc Pro B70 GPUs, using PyAV and VA-API. Frames are decoded, optionally scaled, and encoded on the GPU, and they never reach system memory.
+`timelapse` is a Python 3.14 CLI (Typer and Rich) that turns long 4K camera recordings into time-lapses using PyAV. Intel Arc uses VA-API throughout, Raspberry Pi 5/CM5 uses the HEVC decoder with software scaling and encoding, and CPU uses software throughout.
 
 The pipeline:
 1. `probe` reads the video's properties.
-2. `make_plan` lays out the sample grid and chunks.
-3. A process pool runs `len(gpus) × jobs_per_gpu` workers.
-4. Each worker runs `FramePicker` → `GpuScaler` → encoder → an MP4 segment.
+2. `make_plan` resolves the backend per input and lays out the sample grid and chunks.
+3. A process pool runs up to two workers per Intel GPU by default, or one total on Pi/CPU.
+4. Each worker runs `FramePicker` → optional backend scaler → encoder → an MP4 segment.
 5. `concat_segments` remuxes the segments into the output, without re-encoding.
 
 The module table is in README.md under Layout.
 
-## Commands
+## Raspberry Pi and CPU
+
+On ARM64 Raspberry Pi OS Trixie use the system FFmpeg with `--enable-v4l2-request`, `--enable-sand`, libx265 and libx264. Install build-essential, pkg-config, libdrm-dev and the FFmpeg development packages listed in README.md. The Linux aarch64 marker selects PyAV 16.1.0. The other platforms keep the Intel pin. Rebuild PyAV after changing FFmpeg. A PyPI wheel can import successfully while missing DRM HEVC support.
+
+```bash
+export UV_PROJECT_ENVIRONMENT=.venv-rpi
+uv sync --locked --no-binary-package av --refresh-package av
+TEST_RPI=1 uv run pytest -q -W error::DeprecationWarning
+uv run timelapse recording.mp4 --require-hardware --scale 1920x1080 -o /tmp/pi-check.mp4
+docker compose build test-rpi timelapse-rpi
+./compose-rpi run --rm test-rpi -q
+```
+
+- Pi hardware tests run natively and in Docker. `TEST_RPI=1` makes missing hardware fail the tests. The Compose wrapper resolves the video node by name and its sibling media node through sysfs. Use it for both Pi services. Never assume fixed device numbers. Docker masks /sys/firmware, so Compose mounts only the compatible property read-only. Keep the explicit vidbuf_cached mapping because Docker drops the DMA heap symlink.
+- `backend.py` chooses DRM only for compatible HEVC. Set `allow_software_fallback=False` and verify `is_hwaccel`, including in the worker. PyAV 16 transfers every decoded surface to RAM via FFmpeg. Use a single swscale reformatter per worker and scale only selected frames. Never invoke the Intel ctypes bridge here.
+- If DRM fails, restart the affected segment in software with a warning unless hardware was required. Keep errors in scaling, encoding and muxing separate from this retry. Test both the fallback and strict paths.
+- For independent verification trace `ioctl` with `strace -f` on a synthetic HEVC render. Check both successful `VIDIOC_STREAMON` calls. Compare decoded pixels and timestamps against software. On the CM5 the source-built PyAV and system FFmpeg 7.1.5 matched across forward and backward seeks, B-frame drains and isolated keyframes.
+- The shared picker can hold the selected frame for the next comparison. Restore its source clock after encoding in unscaled exact mode. The Pi/CPU encoders take yuv420p at CRF 22 (libx265) or 20 (libx264), preset `veryfast`. On the Pi, keep x265 `pools=none:frame-threads=4`. Automatic threading detected eight NUMA nodes natively and none inside Docker, which changed the encoded packets. `--jobs-per-gpu` overrides the worker count on these backends too.
+
+### CM5 benchmarks
+
+See README.md and `benchmarks/cm5.csv`. On 160 frames of 4K HEVC with one worker, DRM to 1080p HEVC took 1.96 s for nearest keyframes and 2.39 s for exact. Scaling averaged 8.9 ms per selected 1080p frame across default runs. Profile again before adding PiSP or Vulkan.
+
+- Generate `testsrc2=s=3840x2160:r=20` at 160 frames with system FFmpeg. Encode separate libx264 and libx265 MP4 inputs using `ultrafast` and `keyint=10:min-keyint=10:scenecut=0:open-gop=0:bframes=3` in the codec parameters.
+- Run at 21× with one and two workers in each sampling mode. Require hardware on DRM runs. Change only the software encoder preset between `veryfast` and `ultrafast` in the benchmark harness. Warm up once per case, then average two runs.
+- Wall time covers `run_plan`. Worker times sum across processes. Time `FramePicker.pick` (includes seeks, decode and transfer), the scaler and `encoder.encode` (including drain) separately. Worker CPU is total process CPU seconds divided by wall time, 100% per core. Memory sums worker peak RSS, which can include shared pages. Log temperature and `vcgencmd get_throttled` after each run.
+
+## Intel commands
 
 ```bash
 uv sync
-uv run pytest                                    # host: unit tests only, GPU tests skip
+uv run pytest                                    # host: unit and software tests, GPU tests skip
 uv run ruff check
 uv run ruff format --check
 docker compose build test timelapse              # the images contain the code: rebuild after every change
@@ -35,15 +62,15 @@ docker run --rm --device /dev/dri --group-add 991 -u 1000:1000 \
   -v "$PWD":/data:ro -v /tmp/out:/out timelapse:latest basement.mp4 -o /out/test.mp4 [--scale 1920x1080] [--exact]
 ```
 
-## Environment
+## Intel environment
 
 - **GPUs:** `/dev/dri/renderD128` and `renderD130` are the Arcs. `renderD129` is the AMD iGPU, so never use it. `discover_intel_gpus()` filters by vendor `0x8086`. The render group's GID is 991.
-- **Anything that touches the GPU must run in the container.** The host's `.venv` uses PyAV's PyPI wheel, whose bundled FFmpeg has no VA-API. QSV on Linux needs VA-API too.
+- **Anything that touches an Intel GPU must run in the container.** The host's `.venv` uses PyAV's PyPI wheel, whose bundled FFmpeg has no VA-API. QSV on Linux needs VA-API too.
 - **The image is Alpine 3.24 (musl) with its own FFmpeg 8.1.3**, built in the Dockerfile's `ffmpeg` stage with only the components timelapse uses. See Build below.
 - **PyAV is pinned to `av==18.1.0`.** The image builds it from source (`--no-binary-package av`) against that FFmpeg. av 19 needs FFmpeg 9.
 - **Videos** (`*.mp4`, gitignored) sit in the repo root and belong to the user. Never modify, move or delete them. They get renamed and deleted often, so run `ls` before relying on one.
 
-## Benchmarks
+## Intel benchmarks
 
 - **Use `basement.mp4`:** a 24 h, 3840x2160 H.264 recording, 16.67 fps nominal (17.8 average), keyframes every 1.2 s, 40 GB.
   - At the default 300x it gives 4,798 output frames.
@@ -59,7 +86,7 @@ docker run --rm --device /dev/dri --group-add 991 -u 1000:1000 \
 
 ## Invariants and gotchas
 
-**The GPU frame path**
+**The Intel GPU frame path**
 - **Zero copy:**
   - The decoder uses `HWAccel(..., allow_software_fallback=False, is_hw_owned=True)`.
   - The encoder gets `pix_fmt = "vaapi"` and its own `HWAccel`, then adopts the first frame's frames context.
@@ -103,7 +130,7 @@ docker run --rm --device /dev/dri --group-add 991 -u 1000:1000 \
 - **User decisions, don't change:**
   - `--exact` stays opt-in.
   - `--scale` stays an exact `WxH`: it upscales, and it stretches with a warning.
-  - `--jobs-per-gpu` stays 2 by default. A sweep on `basement.mp4` after the `Decoder` change gave these times:
+  - `--jobs-per-gpu` stays 2 by default on Intel. A sweep on `basement.mp4` after the `Decoder` change gave these times:
 
     | Jobs per GPU | Keyframes, 4K | Keyframes, 1080p | Exact, 4K | Exact, 1080p |
     |---|---|---|---|---|
@@ -113,7 +140,7 @@ docker run --rm --device /dev/dri --group-add 991 -u 1000:1000 \
     | 4 | 10.7 s | 4.8 s | 48.8 s | 42.8 s |
     | 6 | 10.7 s | 4.8 s | 44.4 s | 38.5 s |
 
-**Build**
+**Intel build**
 - **FFmpeg is built with `--disable-everything`,** then each component is enabled by name. Anything missing fails at runtime, often with an unhelpful error. The list of what's enabled is in the build log's configure summary (`docker build --progress=plain`).
   - Enabled for tests or helpers, not renders: `libx264` for `make_video()`, and the NUT muxer for `check_device()`.
   - The output muxers must match `OUTPUT_FORMATS` in `concat.py`, which the CLI checks `-o` against. `UNSUPPORTED_CODECS` lists the codecs a container can't hold (AV1 in MOV).
