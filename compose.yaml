@@ -52,3 +52,26 @@ services:
       dockerfile: Dockerfile.rpi
       target: test
     image: timelapse:test-rpi
+
+  timelapse-nvidia:
+    <<: &nvidia
+      platform: linux/amd64
+      gpus: all
+      environment:
+        NVIDIA_DRIVER_CAPABILITIES: compute,video,utility
+    build:
+      context: .
+      dockerfile: Dockerfile.nvidia
+      target: runtime
+    image: timelapse:nvidia
+    user: ${UID:-1000}:${GID:-1000}
+    volumes:
+      - ${VIDEOS:-.}:/data
+
+  test-nvidia:
+    <<: *nvidia
+    build:
+      context: .
+      dockerfile: Dockerfile.nvidia
+      target: test
+    image: timelapse:test-nvidia

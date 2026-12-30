@@ -1,7 +1,7 @@
 [project]
 name = "timelapse"
 version = "0.1.0"
-description = "Turn long videos into time-lapses on Intel GPUs, Raspberry Pi or CPU with PyAV"
+description = "Turn long videos into time-lapses on NVIDIA or Intel GPUs, Raspberry Pi or CPU with PyAV"
 readme = "README.md"
 authors = [
     { name = "Ian Cooper", email = "icooper@users.noreply.github.com" }
@@ -33,6 +33,7 @@ dev = [
 testpaths = ["tests"]
 markers = [
     "rpi: needs the Pi HEVC decoder and a DRM-enabled PyAV",
+    "nvidia: needs NVIDIA hardware and a CUDA-enabled PyAV (run inside the NVIDIA container)",
     "gpu: needs an Intel GPU and a VA-API-enabled PyAV (run inside the container)",
 ]
 
