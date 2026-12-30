@@ -1,0 +1,17 @@
+# Optional decoder access, applied by ./compose-rpi when the devices exist.
+x-decoder: &decoder
+  devices:
+    - ${RPI_VIDEO:?Run ./compose-rpi}
+    - ${RPI_MEDIA:?Run ./compose-rpi}
+    - /dev/dma_heap:/dev/dma_heap
+    - /dev/dma_heap/vidbuf_cached:/dev/dma_heap/vidbuf_cached
+    - /dev/dri:/dev/dri
+  group_add:
+    - ${VIDEO_GID:-44}
+    - ${RENDER_GID:-992}
+
+services:
+  timelapse-rpi:
+    <<: *decoder
+  test-rpi:
+    <<: *decoder

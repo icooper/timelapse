@@ -9,6 +9,13 @@ x-gpu: &gpu
   group_add:
     - ${RENDER_GID:-991}
 
+# ./compose-rpi discovers the matching video and media nodes before calling Compose.
+x-rpi: &rpi
+  platform: linux/arm64
+  volumes:
+    - &compatible /sys/firmware/devicetree/base/compatible:/run/timelapse/compatible:ro
+  user: ${UID:-1000}:${GID:-1000}
+
 services:
   timelapse:
     <<: *gpu
@@ -26,3 +33,22 @@ services:
       context: .
       target: test
     image: timelapse:test
+
+  timelapse-rpi:
+    <<: *rpi
+    build:
+      context: .
+      dockerfile: Dockerfile.rpi
+      target: runtime
+    image: timelapse:rpi
+    volumes:
+      - *compatible
+      - ${VIDEOS:-.}:/data
+
+  test-rpi:
+    <<: *rpi
+    build:
+      context: .
+      dockerfile: Dockerfile.rpi
+      target: test
+    image: timelapse:test-rpi
