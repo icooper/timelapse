@@ -24,6 +24,7 @@ class VideoInfo:
     codec: str
     frame_rate: Fraction  # nominal rate, used as the default output fps
     avg_fps: float
+    pix_fmt: str | None = None
 
 
 def probe(path: Path) -> VideoInfo:
@@ -35,6 +36,10 @@ def probe(path: Path) -> VideoInfo:
         if not container.streams.video:
             raise TimelapseError(f"{path} has no video stream")
         stream = container.streams.video[0]
+        if stream.codec_context is None:
+            raise TimelapseError(
+                f"no decoder for the video in {path}. Use H.264 or HEVC, or install a compatible FFmpeg build"
+            )
         if container.duration:
             duration = container.duration / av.time_base
         elif stream.duration:
@@ -55,6 +60,7 @@ def probe(path: Path) -> VideoInfo:
             codec=stream.codec_context.name,
             frame_rate=nominal,
             avg_fps=float(avg),
+            pix_fmt=stream.codec_context.pix_fmt,
         )
 
 

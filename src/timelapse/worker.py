@@ -1,32 +1,24 @@
-"""Render one chunk: seek to each sample, decode on the GPU, encode on the GPU, write a segment.
-
-This runs in a worker process. Decoded frames stay in GPU memory, and so do
-frames resized by scale_vaapi: the encoder adopts the frames context of the
-first frame it gets, so everything shares the decoder's VA-API connection and no
-frame is copied to system memory.
-"""
+"""Render one chunk using the selected backend, writing a timestamped MP4 segment."""
 
 from __future__ import annotations
 
 import time
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Protocol
 
 import av
-from av.codec.context import CodecContext
-from av.codec.hwaccel import HWAccel
 from av.video.frame import PictureType
 
-from timelapse.gpu import ENCODERS
+from timelapse.backend import Backend, decoder_context
 from timelapse.sampling import Chunk, prefer_earlier
-from timelapse.scale import GpuScaler, Size
+from timelapse.size import Size
 
 
 class ProgressSink(Protocol):
-    def put(self, item: tuple[int, int]) -> None: ...
+    def put(self, item: tuple[int, int | str]) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -36,8 +28,8 @@ class ChunkJob:
     source: Path
     segment: Path
     fps: Fraction
-    size: Size  # output size; frames are resized on the GPU if it differs from the source's
-    codec: str
+    size: Size
+    backend: Backend
     quality: int
     keyframes_only: bool
     # In exact mode, decode forward instead of seeking when the next sample is
@@ -51,10 +43,15 @@ class ChunkResult:
     frames: int
     decoded: int
     seconds: float
+    warning: str | None = None
+
+
+class DrmError(RuntimeError):
+    """Only a failure in the Pi decoder can trigger software fallback."""
 
 
 class Decoder:
-    """Decodes a stream on the GPU, without the reinitialization a flush causes.
+    """Decodes a stream, without the reinitialization a flush causes.
 
     container.seek() flushes the stream's own decoder, and after a flush FFmpeg
     8.0's H.264 decoder rebuilt its hwaccel, with a new pool of GPU frames. At 4K
@@ -63,18 +60,14 @@ class Decoder:
     or before going back to a packet it has already decoded.
     """
 
-    def __init__(self, stream, device: str):
-        hwaccel = HWAccel("vaapi", device, allow_software_fallback=False, is_hw_owned=True)
-        self.context = CodecContext.create(stream.codec_context.codec, "r", hwaccel=hwaccel)
-        # Unlike av.open(), CodecContext.create() falls back to software silently.
-        if not self.context.is_hwaccel:
-            raise RuntimeError(f"{stream.codec_context.name} can't be decoded on {device}")
-        self.context.extradata = stream.codec_context.extradata
-        # PyAV presets pix_fmt to "vaapi". FFmpeg's AV1 decoder takes that to mean
-        # its hwaccel is already set up, skips get_format() and can't allocate
-        # frames. A software format makes it negotiate the hwaccel.
-        if sw_format := stream.codec_context.pix_fmt:
-            self.context.pix_fmt = sw_format
+    def __init__(self, stream, device: str, decoder: str = "vaapi"):
+        self.drm = decoder == "drm"
+        try:
+            self.context = decoder_context(stream, device, decoder)
+        except (av.FFmpegError, RuntimeError, ValueError) as exc:
+            if self.drm:
+                raise DrmError(str(exc)) from exc
+            raise
         self.flushes = 0
         self._start: int | None = None  # pts of the first packet since the last seek
         self._last: int | None = None  # highest pts decoded since the last flush
@@ -83,6 +76,11 @@ class Decoder:
     def seek(self) -> None:
         """Call after seeking the container: the next packet starts a new run of frames."""
         self._start = None
+
+    def missing_frame(self, t: float) -> RuntimeError:
+        # Retry only if the decoder actually received packets after the seek.
+        error = DrmError if self.drm and self._start is not None else RuntimeError
+        return error(f"no frame decoded near {t:.3f}s")
 
     def decode(self, packet: av.Packet | None) -> list[av.VideoFrame]:
         """Frames from `packet`; None, or the empty packet that ends a demux, drains the decoder."""
@@ -96,7 +94,12 @@ class Decoder:
                     self._drained, self._last = False, None
                 self._start = packet.pts
             self._last = packet.pts if self._last is None else max(self._last, packet.pts)
-        frames = self.context.decode(packet)
+        try:
+            frames = self.context.decode(packet)
+        except (av.FFmpegError, RuntimeError) as exc:
+            if self.drm:
+                raise DrmError(str(exc)) from exc
+            raise
         # Frames still held for reordering from before a seek. Seeks that don't
         # flush go forward, so all of them come before the new run.
         return [f for f in frames if self._start is None or f.pts >= self._start]
@@ -151,6 +154,8 @@ class FramePicker:
         # returns it, at the cost of a flush before the next pick.
         frames = self.decoder.decode(chosen) or self.decoder.decode(None)
         self.decoded += 1
+        if not frames:
+            raise self.decoder.missing_frame(t)
         return frames[0]
 
     def _decode_from(self, t: float) -> Iterator[av.VideoFrame]:
@@ -174,29 +179,37 @@ class FramePicker:
             before = frame
         self._frames = None
         if before is None:
-            raise RuntimeError(f"no frame found near {t:.3f}s")
+            raise self.decoder.missing_frame(t)
         return before
 
 
 def render_chunk(job: ChunkJob, progress: ProgressSink | None = None) -> ChunkResult:
+    try:
+        return _render_chunk(job, progress)
+    except DrmError as exc:
+        if not job.backend.allow_fallback:
+            raise RuntimeError(
+                f"Pi HEVC decoding failed ({exc}). Check device access or omit --require-hardware"
+            ) from exc
+        warning = f"Pi HEVC decoding failed ({exc}). Retrying chunk {job.chunk.index} with software decoding"
+    if progress is not None:
+        progress.put((job.chunk.index, warning))
+    # Restart the whole segment so the encoder and the sample grid both start at frame zero.
+    backend = replace(job.backend, decoder="software", allow_fallback=False)
+    return replace(_render_chunk(replace(job, backend=backend), progress), warning=warning)
+
+
+def _render_chunk(job: ChunkJob, progress: ProgressSink | None) -> ChunkResult:
     started = time.perf_counter()
     with (
         av.open(str(job.source)) as source,
         av.open(str(job.segment), "w", format="mp4") as segment,
     ):
         stream = source.streams.video[0]
-        encoder = segment.add_stream(
-            ENCODERS[job.codec],
-            rate=job.fps,
-            hwaccel=HWAccel("vaapi", job.device),
-            options={"rc_mode": "CQP", "global_quality": str(job.quality)},
-        )
+        encoder = job.backend.create_encoder(segment, job.device, job.fps, job.quality)
         source_size = Size(stream.codec_context.width, stream.codec_context.height)
-        scaler = GpuScaler(job.size) if job.size != source_size else None
+        scaler = job.backend.scaler(job.size) if job.size != source_size else None
         encoder.width, encoder.height = job.size.width, job.size.height
-        # The input frames are GPU surfaces. With pix_fmt "vaapi" the encoder
-        # adopts their frames context instead of uploading from system memory.
-        encoder.pix_fmt = "vaapi"
         encoder.codec_context.gop_size = max(1, round(2 * job.fps))
         frame_time = 1 / job.fps
         encoder.time_base = frame_time
@@ -216,7 +229,7 @@ def render_chunk(job: ChunkJob, progress: ProgressSink | None = None) -> ChunkRe
         picker = FramePicker(
             source,
             stream,
-            Decoder(stream, job.device),
+            Decoder(stream, job.device, job.backend.decoder),
             keyframes_only=job.keyframes_only,
             seek_ahead=job.seek_ahead,
         )
@@ -224,11 +237,17 @@ def render_chunk(job: ChunkJob, progress: ProgressSink | None = None) -> ChunkRe
             frame = picker.pick(t)
             if scaler is not None:
                 frame = scaler(frame)
+            # Exact mode keeps the last decoded frame for the next comparison.
+            # Without a scaler the encoder gets that very frame, so restore its source clock.
+            if not job.keyframes_only and scaler is None:
+                source_pts, source_base = frame.pts, frame.time_base
             frame.pts, frame.time_base, frame.duration = n, frame_time, 1
             # Decoded keyframes keep pict_type I, which encoders treat as a forced
             # keyframe; left alone, every output frame would be an IDR frame.
             frame.pict_type = PictureType.NONE
             write(encoder.encode(frame))
+            if not job.keyframes_only and scaler is None:
+                frame.pts, frame.time_base = source_pts, source_base
             if progress is not None:
                 progress.put((job.chunk.index, n + 1))
         write(encoder.encode(None))

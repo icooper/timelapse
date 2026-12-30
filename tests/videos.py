@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
 from pathlib import Path
 
 import av
@@ -28,15 +29,28 @@ def read_index(frame: av.VideoFrame) -> int:
     return hi * BASE + lo
 
 
-def make_video(path: Path, *, seconds: float, fps: int = 20, gop: int = 20, bframes: bool = True) -> Path:
-    """H.264 with a keyframe exactly every `gop` frames.
+def make_video(
+    path: Path,
+    *,
+    seconds: float,
+    codec: str = "h264",
+    fps: int | Fraction = 20,
+    gop: int = 20,
+    bframes: bool = True,
+) -> Path:
+    """H.264 or HEVC with a keyframe exactly every `gop` frames.
 
     Some cameras use B-frames, so the decoder holds frames back for reordering.
     Others, like the ones benchmarked in the README, don't.
     """
     params = f"keyint={gop}:min-keyint={gop}:scenecut=0" + ("" if bframes else ":bframes=0")
+    encoder = "libx265" if codec == "hevc" else "libx264"
+    if codec == "hevc":
+        params += ":open-gop=0:log-level=error"
     with av.open(str(path), "w") as out:
-        stream = out.add_stream("libx264", rate=fps, options={"preset": "veryfast", "x264-params": params})
+        stream = out.add_stream(
+            encoder, rate=fps, options={"preset": "veryfast", f"{encoder[3:]}-params": params}
+        )
         stream.width, stream.height, stream.pix_fmt = WIDTH, HEIGHT, "yuv420p"
         for i in range(round(seconds * fps)):
             frame = av.VideoFrame.from_ndarray(paint(i), format="yuv420p")

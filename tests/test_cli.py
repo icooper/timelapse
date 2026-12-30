@@ -160,3 +160,31 @@ def test_mov_output_rejects_av1(clip, tmp_path):
     result = dry_run(clip, "--codec", "av1", "-o", str(tmp_path / "out.mov"))
     assert result.exit_code == 2, result.output
     assert ".mov files can't hold av1; use .mp4 or .mkv" in flat(result.output)
+
+
+def test_input_without_decoder_has_a_clean_error(clip, tmp_path):
+    source = tmp_path / "unknown.mp4"
+    # Leave the video track intact but give it an unrecognized sample entry.
+    source.write_bytes(clip.read_bytes().replace(b"avc1", b"zzzz"))
+    result = dry_run(source)
+    assert result.exit_code == 1
+    assert "decoder" in result.output and "unknown.mp4" in result.output
+
+
+@pytest.mark.parametrize("collision", ["same", "hardlink", "symlink", "another input"])
+def test_outputs_must_not_overwrite_inputs(clip, tmp_path, collision):
+    target = tmp_path / "out.mp4"
+    if collision == "same":
+        target = clip
+    elif collision == "hardlink":
+        target.hardlink_to(clip)
+    elif collision == "symlink":
+        target.symlink_to(clip)
+    if collision == "another input":
+        second = default_output(clip, 300)
+        second.touch()
+        result = CliRunner().invoke(app, [str(clip), str(second), "--dry-run"])
+    else:
+        result = dry_run(clip, "-o", str(target))
+    assert result.exit_code != 0
+    assert "overwrite" in result.output

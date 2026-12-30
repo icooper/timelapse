@@ -1,0 +1,18 @@
+#!/bin/sh
+# Compose needs the host paths and group IDs before it creates the container.
+set -eu
+for node in /sys/class/video4linux/video*; do
+    [ -r "$node/name" ] && [ "$(cat "$node/name")" = rpi-hevc-dec ] || continue
+    for media in "$node"/device/media*; do
+        [ -d "$media" ] || continue
+        export RPI_VIDEO="/dev/${node##*/}" RPI_MEDIA="/dev/${media##*/}"
+        [ -c "$RPI_VIDEO" ] && [ -c "$RPI_MEDIA" ] || continue
+        [ -c /dev/dma_heap/vidbuf_cached ] && [ -d /dev/dri ] || continue
+        VIDEO_GID=$(stat -c %g "$RPI_VIDEO")
+        RENDER_GID=$(getent group render | cut -d: -f3)
+        export VIDEO_GID RENDER_GID
+        exec docker compose -f compose.yaml -f compose.rpi.yaml "$@"
+    done
+done
+# Leave fallback and --require-hardware decisions to the CLI.
+exec docker compose "$@"
