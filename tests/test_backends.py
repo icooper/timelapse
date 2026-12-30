@@ -106,6 +106,8 @@ def test_driver_discovery(tmp_path):
 
 
 def test_inaccessible_decoder(clips, monkeypatch, tmp_path):
+    monkeypatch.setattr(backend.nvidia, "discover", lambda: {})
+    monkeypatch.setattr(backend, "discover_intel_gpus", lambda: [])
     node = tmp_path / "video77"
     monkeypatch.setattr(backend, "pi_decoder", lambda: node)
     monkeypatch.setattr(backend, "is_pi", lambda: True)
@@ -164,10 +166,10 @@ def test_drm_failure_restarts_segment_unless_required(clips, monkeypatch, tmp_pa
         def flush_buffers(self):
             self.context.flush_buffers()
 
-    def decoder(stream, device, method):
+    def decoder(stream, device, method, **kwargs):
         if method == "drm":
             return FailingDecoder(stream)
-        return original(stream, device, method)
+        return original(stream, device, method, **kwargs)
 
     monkeypatch.setattr(worker, "decoder_context", decoder)
     backend = Backend("rpi", ["rpi"], "drm", "libx264", allow_fallback=True)
@@ -198,6 +200,7 @@ def test_drm_failure_restarts_segment_unless_required(clips, monkeypatch, tmp_pa
 
 
 def test_auto_without_hardware_warns(clips, monkeypatch):
+    monkeypatch.setattr(backend.nvidia, "discover", lambda: {})
     monkeypatch.setattr(backend, "is_pi", lambda: False)
     monkeypatch.setattr(backend, "discover_intel_gpus", lambda: [])
     result = CliRunner().invoke(app, [str(clips["hevc"]), "--dry-run"])

@@ -1,6 +1,6 @@
-"""Resize frames on the GPU with FFmpeg's scale_vaapi filter, keeping them in GPU memory.
+"""Resize frames on the GPU with FFmpeg's hardware filters, keeping them in GPU memory.
 
-PyAV 18's filter graph can run scale_vaapi, but it can't give the graph's buffer
+PyAV 18's filter graph can run scale_vaapi and scale_cuda, but it can't give the graph's buffer
 source the frames context of the GPU frames it will receive, which hardware
 filters need. This module fills that gap: it calls av_buffersrc_parameters_set
 through ctypes, on the same libavfilter PyAV loaded. That needs a few raw
@@ -39,6 +39,7 @@ BUFFERSRC_PARAMS_FORMAT, BUFFERSRC_PARAMS_HW_FRAMES_CTX = 0, 40
 PYAV_VERSION = "18.1."
 LIBRARY_MAJORS = {"libavutil": 60, "libavfilter": 11}
 VAAPI = int(av.VideoFormat("vaapi"))
+FILTERS = {"vaapi": "scale_vaapi", "cuda": "scale_cuda"}
 
 
 def unsupported_reason() -> str | None:
@@ -52,17 +53,19 @@ def unsupported_reason() -> str | None:
 
 
 class GpuScaler:
-    """Resizes VA-API frames with scale_vaapi."""
+    """Resizes VA-API or CUDA frames on the device that decoded them."""
 
-    def __init__(self, size: Size):
+    def __init__(self, size: Size, hardware: str = "vaapi"):
         if reason := unsupported_reason():
             raise RuntimeError(reason)
         self.size = size
+        self.hardware = hardware
+        self.format = int(av.VideoFormat(hardware))
         self._graph: Graph | None = None
         self._input: tuple[int, int, int] | None = None  # (sw_format, width, height) of the graph
 
     def __call__(self, frame: av.VideoFrame) -> av.VideoFrame:
-        frames_ref, sw_format = _frames_context(frame)
+        frames_ref, sw_format = _frames_context(frame, self.format)
         # Frames can come from different pools of GPU frames: FFmpeg 8.0 made a
         # new one whenever the decoder was flushed, which keyframe mode does for
         # every pick on streams with B-frames. A graph can take surfaces from
@@ -78,14 +81,15 @@ class GpuScaler:
         graph = Graph()
         # FFmpeg 8 won't initialize a buffer source with a hardware format until it
         # has a frames context, and PyAV can't pass one. So the source starts out
-        # as nv12 and is switched to VA-API before the graph is configured.
+        # as nv12 and is switched to the hardware format before the graph is configured.
         # Frames drained from the decoder have no time base, and the worker sets
         # timestamps after scaling, so the graph uses a fixed one.
         source = graph.add_buffer(
             width=frame.width, height=frame.height, format="nv12", time_base=Fraction(1, 90000)
         )
-        _set_hw_frames(source, frames_ref)
-        scale = graph.add("scale_vaapi", w=str(self.size.width), h=str(self.size.height))
+        _set_hw_frames(source, frames_ref, self.format)
+        options = {"interp_algo": "bicubic"} if self.hardware == "cuda" else {}
+        scale = graph.add(FILTERS[self.hardware], w=str(self.size.width), h=str(self.size.height), **options)
         sink = graph.add("buffersink")
         source.link_to(scale)
         scale.link_to(sink)
@@ -104,7 +108,7 @@ def _int(address: int) -> int:
     return ctypes.c_int.from_address(address).value
 
 
-def _frames_context(frame: av.VideoFrame) -> tuple[int, int]:
+def _frames_context(frame: av.VideoFrame, hardware_format: int = VAAPI) -> tuple[int, int]:
     """The frame's hw_frames_ctx reference, and the software format of its surfaces."""
     avframe = _pointer(id(frame) + FRAME_PTR)
     fields = avframe and (
@@ -112,16 +116,16 @@ def _frames_context(frame: av.VideoFrame) -> tuple[int, int]:
         _int(avframe + AVFRAME_HEIGHT),
         _int(avframe + AVFRAME_FORMAT),
     )
-    if fields != (frame.width, frame.height, VAAPI):
-        raise RuntimeError(f"{LAYOUT_ERROR} (or {frame} isn't a VA-API frame)")
+    if fields != (frame.width, frame.height, hardware_format):
+        raise RuntimeError(f"{LAYOUT_ERROR} (or {frame} isn't the expected VA-API or CUDA frame)")
     ref = _pointer(avframe + AVFRAME_HW_FRAMES_CTX)
     frames_ctx = ref and _pointer(ref + AVBUFFERREF_DATA)
-    if not frames_ctx or _int(frames_ctx + AVHWFRAMESCONTEXT_FORMAT) != VAAPI:
-        raise RuntimeError(f"{frame} has no VA-API frames context")
+    if not frames_ctx or _int(frames_ctx + AVHWFRAMESCONTEXT_FORMAT) != hardware_format:
+        raise RuntimeError(f"{frame} has no matching hardware frames context")
     return ref, _int(frames_ctx + AVHWFRAMESCONTEXT_SW_FORMAT)
 
 
-def _set_hw_frames(source: FilterContext, frames_ref: int) -> None:
+def _set_hw_frames(source: FilterContext, frames_ref: int, hardware_format: int) -> None:
     ctx = _pointer(id(source) + FILTER_CONTEXT_PTR)
     name = ctx and _pointer(ctx + AVFILTERCONTEXT_NAME)
     if not name or ctypes.string_at(name).decode() != source.name:
@@ -131,7 +135,7 @@ def _set_hw_frames(source: FilterContext, frames_ref: int) -> None:
     if not params:
         raise MemoryError("av_buffersrc_parameters_alloc() failed")
     try:
-        ctypes.c_int.from_address(params + BUFFERSRC_PARAMS_FORMAT).value = VAAPI
+        ctypes.c_int.from_address(params + BUFFERSRC_PARAMS_FORMAT).value = hardware_format
         # Borrowed: av_buffersrc_parameters_set() takes its own reference.
         ctypes.c_void_p.from_address(params + BUFFERSRC_PARAMS_HW_FRAMES_CTX).value = frames_ref
         error = set_parameters(ctx, params)

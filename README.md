@@ -1,8 +1,30 @@
 # timelapse
 
-Turn long recordings into time-lapses on Intel Arc GPUs, Raspberry Pi or CPU. The default speedup is 300× and the default output is HEVC. Each worker selects source frames on the same time grid, resizes only the selected frames and writes an MP4 segment. The segments are joined without re-encoding.
+Turn long recordings into time-lapses on NVIDIA GPUs, Intel Arc GPUs, Raspberry Pi or CPU. The default speedup is 300× and the default output is HEVC. Each worker selects source frames on the same time grid, resizes only the selected frames and writes an MP4 segment. The segments are joined without re-encoding.
 
 ## Usage
+
+### NVIDIA
+
+Use Docker Compose on Linux amd64 with the NVIDIA driver, NVIDIA Container Toolkit and Docker configured for GPU access. The NVIDIA image builds PyAV 18.1 against FFmpeg 8.1.3 with NVDEC, CUDA scaling and NVENC. The host only needs the driver and container runtime. We tested two Quadro RTX 4000 cards on driver 535.216.03.
+
+```bash
+docker compose build timelapse-nvidia
+docker compose run --rm timelapse-nvidia video.mp4 --dry-run
+docker compose run --rm timelapse-nvidia video.mp4 --scale 1920x1080
+docker compose run --rm timelapse-nvidia video.mp4 --backend nvidia --device 1
+docker compose run --rm timelapse-nvidia video.mp4 --device 0 --device 1 --jobs-per-gpu 2
+```
+
+If your videos belong to a different user than the default container UID and GID (1000:1000), add `--user "$(id -u):$(id -g)"` after `run --rm` so the output is writable.
+
+NVIDIA supports 8-bit 4:2:0 H.264 and HEVC input and output. It uses NVENC preset `p4` with constant QP (HEVC 22, H.264 20). The same quality number can give different file sizes and picture quality on different encoders.
+
+Each worker decodes, selects, resizes and encodes on one GPU. A single recording is split into contiguous chunks and assigned round-robin to the usable cards. Device numbers are CUDA indices **inside the container**. Check `--dry-run` for the proposed assignment. It skips the live codec checks, so the final assignment can change.
+
+Before rendering, timelapse tries the requested pipeline on each selected GPU with the requested worker count. It warns and skips automatically discovered cards that fail, for example when another application uses most of their memory. Every GPU named with `--device` must work. If no NVIDIA card works, `--backend nvidia` fails and `auto` tries the next backend available in the environment. The NVIDIA image includes CPU fallback. Use `--require-hardware` to prevent software decoding. If a GPU fails mid-render, free GPU memory or reduce `--jobs-per-gpu` and retry.
+
+If no GPU is visible, check `nvidia-smi` on the host and `docker compose run --rm --entrypoint nvidia-smi timelapse-nvidia`. A Docker error before the container starts requires fixing the host runtime or choosing another service.
 
 ### Raspberry Pi 5 and Compute Module 5
 
@@ -49,22 +71,22 @@ docker compose run --rm timelapse clip.mp4 --dry-run              # show the pla
 
 ### Options
 
-In both Docker workflows the current folder is mounted at `/data`. Set `VIDEOS=/path/to/videos` to use another folder. On Intel, if your `render` group isn't GID 991, also set `RENDER_GID=$(getent group render | cut -d: -f3)`.
+In each Docker workflow the current folder is mounted at `/data`. Set `VIDEOS=/path/to/videos` to use another folder. On Intel, if your `render` group isn't GID 991, also set `RENDER_GID=$(getent group render | cut -d: -f3)`.
 
 | Option | Default | |
 |---|---|---|
-| `--backend` | `auto` | Detect a Pi from its device tree, then look for Intel render nodes, otherwise use CPU. Choose `intel`, `rpi` or `cpu` explicitly to override |
+| `--backend` | `auto` | Try NVIDIA, Intel, Raspberry Pi, then CPU. Choose `nvidia`, `intel`, `rpi` or `cpu` to override |
 | `--require-hardware` | off | Require hardware decoding. Pi scaling and encoding still use the CPU |
 | `--speedup` | 300 | How many times faster than real time the output plays. A whole number, at least 2 |
 | `--fps` | input's rate | Output frame rate. It doesn't change the speedup, only the smoothness |
 | `--scale` | input's size | Output size as `WxH`. `-1` on one side keeps the aspect ratio, e.g. `1920x-1`. See [Scaling](#scaling) |
 | `-o`, `--output` | `<input>_<speedup>x.mp4` | Output file: `.mp4`, `.mov` or `.mkv`. MOV can't hold AV1. The folder must be writable and the target must differ from every input |
 | `--codec` | `hevc` | `hevc` (tagged `hvc1` for Apple players), `h264` or `av1` (Intel only) |
-| `--quality` | 22 / 20 / 90 | CQP on Intel, CRF (0–51) on Pi/CPU. Lower is better |
+| `--quality` | 22 / 20 / 90 | CQP on NVIDIA (0–51) and Intel, CRF (0–51) on Pi/CPU. Lower is better |
 | `--exact` / `--keyframes` | auto | How frames are picked; see below |
 | `--start`, `--end` | whole file | Source range in seconds |
-| `--device` | all Intel GPUs | Select Intel and use these render nodes, e.g. `/dev/dri/renderD128` |
-| `--jobs-per-gpu` | 2 on Intel, 1 elsewhere | Parallel workers per Intel GPU, or total workers on Pi/CPU |
+| `--device` | all usable GPUs | Repeat for multiple devices. A CUDA index (e.g. `0`) selects NVIDIA, a render node (e.g. `/dev/dri/renderD128`) selects Intel |
+| `--jobs-per-gpu` | 3 on NVIDIA, 2 on Intel, 1 elsewhere | Parallel workers per NVIDIA or Intel GPU, or total workers on Pi/CPU |
 | `--dry-run` | off | Print the plan without starting the decoder or encoder |
 | `--keep-temp` | off | Keep intermediate MP4 segments beside the output |
 
@@ -84,6 +106,19 @@ Times on a 24 h 4K H.264 recording (16.67 fps, keyframes every 1.2 s, 40 GB) at 
 
 Scaled runs are faster because encoding 1080p frames is much cheaper than encoding 4K ones. At 4K, nearest-keyframe runs are limited by the encoder.
 
+### NVIDIA measurements
+
+A 24-hour 4K H.264 camera recording (20 fps, 1 s keyframes, 20.82 GiB) yielded 5,762 frames of 1080p HEVC at 300×. These times use nearest keyframes and constant QP 22. They are medians of three renders after a warm-up, including worker startup and remuxing. Input probing, codec checks and the first CUDA kernel compilation happen before the render timer starts.
+
+| Workers per GPU | One Quadro RTX 4000 | Two Quadro RTX 4000s |
+|---|---:|---:|
+| 1 | 39.35 s | 21.95 s |
+| 2 | — | 12.78 s |
+| **3 (default)** | 17.22 s | **10.10 s** |
+| 4 | — | 10.38 s |
+
+Three workers per card gave the fastest render, using about 1.14 GiB per card. The second GPU improved throughput by 1.70× at that setting. For short clips or a busy GPU, try `--jobs-per-gpu 1`. See the [measurements](benchmarks/nvidia.csv) and [benchmark script](benchmarks/nvidia.py).
+
 ### Compute Module 5 measurements
 
 These are short, synthetic tests on a four-core CM5 with Raspberry Pi FFmpeg 7.1.5 and PyAV 16.1.0. Each source has 160 4K frames at 20 fps, B-frames and a closed GOP of 10. A 21× speedup selects eight frames, decoding eight in keyframe mode and 36 in exact mode. The table shows mean wall time for two runs after a warm-up, with one worker and the `veryfast` preset. It includes process startup and remuxing.
@@ -102,7 +137,7 @@ A separate 300× check on a 24-hour 4K H.264 camera recording produced 5,762 fra
 
 ## Scaling
 
-On Pi/CPU, `--scale WxH` uses a reusable swscale context. On Intel it resizes each output frame with FFmpeg's `scale_vaapi` filter. Frames go from the decoder through the scaler to the encoder without leaving GPU memory. Scaling takes about 0.1 ms per frame, and the smaller encode more than makes up for it. Only the output frames are scaled, not every frame decoded on the way to them. With `-1` on one side, that side is computed from the input's aspect ratio, so `--scale 1920x-1` gives 1920x1080 for 16:9 input and 1920x1440 for 4:3.
+On Pi/CPU, `--scale WxH` uses a reusable swscale context. NVIDIA uses bicubic `scale_cuda` and Intel uses `scale_vaapi`. Frames go from the decoder through the scaler to the encoder without leaving GPU memory. On Intel, scaling takes about 0.1 ms per frame, and the smaller encode more than makes up for it. Only the output frames are scaled, not every frame decoded on the way to them. With `-1` on one side, that side is computed from the input's aspect ratio, so `--scale 1920x-1` gives 1920x1080 for 16:9 input and 1920x1440 for 4:3.
 
 On the B70, `scale_vaapi`'s `default`, `fast` and `hq` modes produce identical output. Scaling 4K camera frames to 1080p measured 43.2 dB PSNR against a software Lanczos scale, better than software bilinear (38.4 dB).
 
@@ -115,18 +150,20 @@ Limitations:
 - **Stored pixels.** Sizes and aspect ratios use the frame's stored width and height. Rotation metadata and non-square pixels are ignored.
 - **Color.** There is no HDR tone mapping. Pi/CPU output is always 8-bit 4:2:0. Intel preserves the input format and has been tested with 8-bit 4:2:0 H.264.
 - **Intel scaling.** The driver chooses the algorithm. CPU scaling on the Intel host would cost about 10 ms per frame, including 6.5 ms to copy each 4K frame out of GPU memory, plus 3–4.4 ms to scale it.
-- **The Intel GPU bridge requires PyAV 18.1 and FFmpeg 8.** PyAV can't pass a GPU frames context to a filter graph, so `scale.py` makes that one libavfilter call through ctypes, using struct offsets pinned for these versions. With any other version, `--scale` refuses to run instead of guessing. After upgrading either, check the offsets: `tests/test_scale.py` checks the ones it can on the host, and the GPU tests cover the rest.
+- **The NVIDIA and Intel GPU bridge requires PyAV 18.1 and FFmpeg 8.** PyAV can't pass a GPU frames context to a filter graph, so `scale.py` makes that one libavfilter call through ctypes, using struct offsets pinned for these versions. With any other version, `--scale` refuses to run instead of guessing. After upgrading either, check the offsets: `tests/test_scale.py` checks the ones it can on the host, and the GPU tests cover the rest.
 
 ## Development
 
-For native Pi tests use the [Pi setup](#raspberry-pi-5-and-compute-module-5) above and run `TEST_RPI=1 uv run pytest` to require a working decoder. The commands below cover the Intel workflow.
+For native Pi tests use the [Pi setup](#raspberry-pi-5-and-compute-module-5) above and run `TEST_RPI=1 uv run pytest` to require a working decoder. Rebuild images after changing the code. Run the matching tests on each hardware platform.
 
 ```bash
 uv sync                                   # host: PyAV's PyPI wheel, enough for unit tests
 uv run pytest                             # hardware tests depend on available devices
 uv run ruff check
 uv run ruff format --check
-docker compose build test timelapse       # rebuild after every change; the images contain the code
+docker compose build test-nvidia timelapse-nvidia
+docker compose run --rm test-nvidia -q    # requires working NVIDIA hardware
+docker compose build test timelapse
 docker compose run --rm test              # everything, including GPU end-to-end tests
 ```
 
@@ -147,8 +184,9 @@ The backend tests render synthetic videos whose frames have their frame number p
 | `worker.py` | Shared frame picker, decoder state, timestamp checks and MP4 segment writing |
 | `backend.py` | Device discovery, backend selection, decoder, scaler and encoder setup |
 | `size.py` | Shared output-size math |
-| `scale.py` | Intel `scale_vaapi` filter graphs and ctypes bridge |
+| `scale.py` | CUDA and VA-API filter graphs and ctypes bridge |
 | `concat.py` | Joins segments into the final MP4 |
 | `probe.py` | Video info and keyframe spacing (demuxing only) |
 | `sampling.py` | Pure logic: sample grid, chunks, mode choice |
+| `nvidia.py` | Finds CUDA devices and maps NVENC codecs |
 | `gpu.py` | Finds Intel render nodes; checks VA-API encoding |
