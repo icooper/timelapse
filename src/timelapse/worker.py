@@ -62,11 +62,11 @@ class Decoder:
     or before going back to a packet it has already decoded.
     """
 
-    def __init__(self, stream, device: str, decoder: str = "vaapi"):
+    def __init__(self, stream, device: str, decoder: str = "vaapi", *, separate_context: bool = False):
         self.cuda = decoder == "cuda"
         self.drm = decoder == "drm"
         try:
-            self.context = decoder_context(stream, device, decoder)
+            self.context = decoder_context(stream, device, decoder, separate_context=separate_context)
         except (av.FFmpegError, RuntimeError, ValueError) as exc:
             if self.drm:
                 raise DrmError(str(exc)) from exc
@@ -189,26 +189,33 @@ class FramePicker:
 
 
 def check_nvidia(
-    device: str, jobs: int, source: Path, backend: Backend, size: Size, fps: Fraction, quality: int
+    device: str,
+    jobs: int,
+    source: Path,
+    backend: Backend,
+    size: Size,
+    fps: Fraction,
+    quality: int,
+    active: ExitStack,
 ) -> str | None:
     """Exercise the requested CUDA path, keeping concurrent sessions alive on this card."""
     if not av.__version__.startswith("18.1.") or backend.encoder not in av.codecs_available:
         return f"NVIDIA needs PyAV 18.1 with {backend.encoder}, use the NVIDIA container"
     try:
-        with av.open(str(source)) as video, ExitStack() as stack:
+        with av.open(str(source)) as video:
             stream = video.streams.video[0]
             scaling = size != Size(stream.width, stream.height)
             if scaling and "scale_cuda" not in av.filter.filters_available:
                 return "PyAV lacks scale_cuda, use the NVIDIA container"
             sessions = []
-            for _ in range(jobs):
-                decoder = Decoder(stream, device, "cuda")
+            for slot in range(jobs):
+                decoder = Decoder(stream, device, "cuda", separate_context=slot > 0)
                 picker = FramePicker(video, stream, decoder, keyframes_only=True, seek_ahead=0)
                 frame = picker.pick(float((stream.start_time or 0) * stream.time_base))
                 scaler = backend.scaler(size) if scaling else None
                 if scaler:
                     frame = scaler(frame)
-                segment = stack.enter_context(av.open(io.BytesIO(), "w", format="mp4"))
+                segment = active.enter_context(av.open(io.BytesIO(), "w", format="mp4"))
                 encoder = backend.create_encoder(segment, device, fps, quality)
                 encoder.width, encoder.height = size.width, size.height
                 frame.pts, frame.time_base = 0, 1 / fps
@@ -217,6 +224,9 @@ def check_nvidia(
                 sessions.append((decoder, scaler, encoder, segment))
             for _, _, encoder, segment in sessions:
                 segment.mux(encoder.encode(None))
+            # NVENC session quotas can span cards. Keep these codecs alive
+            # until the last device has also opened its allotted sessions.
+            active.callback(sessions.clear)
     except (av.FFmpegError, RuntimeError, ValueError, MemoryError) as exc:
         return f"{exc}. Check GPU memory, video driver access and --jobs-per-gpu"
     return None

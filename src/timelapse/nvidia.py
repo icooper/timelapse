@@ -16,6 +16,8 @@ def discover() -> dict[str, str]:
         return {}
     devices = {}
     for index in range(count.value):
+        # A missing display name must not hide a card from codec preflight.
+        devices[str(index)] = "unknown model"
         device = ctypes.c_int()
         if driver.cuDeviceGet(ctypes.byref(device), index):
             continue

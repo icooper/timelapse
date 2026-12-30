@@ -166,10 +166,10 @@ def test_drm_failure_restarts_segment_unless_required(clips, monkeypatch, tmp_pa
         def flush_buffers(self):
             self.context.flush_buffers()
 
-    def decoder(stream, device, method):
+    def decoder(stream, device, method, **kwargs):
         if method == "drm":
             return FailingDecoder(stream)
-        return original(stream, device, method)
+        return original(stream, device, method, **kwargs)
 
     monkeypatch.setattr(worker, "decoder_context", decoder)
     backend = Backend("rpi", ["rpi"], "drm", "libx264", allow_fallback=True)

@@ -137,7 +137,7 @@ def describe(plan: Plan) -> None:
     console.print(f"🔑 {kf_text} → {mode}")
     devices = ", ".join(plan.device_label(d) for d in plan.devices)
     console.print(
-        f"🧩 1 frame per {step:.4g}s of source → {plan.frames} frames, "
+        f"🧩 1 frame per {step:.4g}s of source → {plan.frames} {'frame' if plan.frames == 1 else 'frames'}, "
         f"{float(plan.frames / plan.fps):.1f}s at {float(plan.fps):.4g} fps, "
         f"{len(plan.chunks)} {'chunk' if len(plan.chunks) == 1 else 'chunks'} on {devices}"
     )
@@ -231,7 +231,7 @@ def timelapse(
         bool, typer.Option("--require-hardware", help="Fail if hardware decoding is unavailable.")
     ] = False,
     jobs_per_gpu: Annotated[
-        int | None, typer.Option(min=1, help="Workers per device (Intel 2, NVIDIA/Pi/CPU 1).")
+        int | None, typer.Option(min=1, help="Workers per device (NVIDIA 3, Intel 2, Pi/CPU 1).")
     ] = None,
     exact: Annotated[bool, typer.Option("--exact", help="Always pick the exact nearest frame.")] = False,
     keyframes: Annotated[

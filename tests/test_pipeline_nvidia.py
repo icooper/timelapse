@@ -37,10 +37,12 @@ def clips(tmp_path_factory):
 )
 def test_cuda_render(clips, tmp_path, source, codec, mode, scale, expected):
     output = tmp_path / "out.mp4"
-    settings = Settings(speedup=17, mode=mode, codec=codec, scale=scale, require_hardware=True)
+    settings = Settings(
+        speedup=17, mode=mode, codec=codec, scale=scale, require_hardware=True, jobs_per_gpu=1
+    )
     devices = list(nvidia.discover())
     plan = make_plan(clips[source], output, settings, devices)
-    assert plan.backend.name == "nvidia" and plan.devices == devices
+    assert plan.backend.name == "nvidia" and plan.devices == devices[: len(expected)]
     assert len(plan.chunks) == min(len(devices), len(expected))
     run_plan(plan)
     assert decode_indices(output) == expected

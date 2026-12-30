@@ -7,6 +7,7 @@ import queue
 import tempfile
 from collections.abc import Callable
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
 from multiprocessing import get_context
@@ -30,6 +31,7 @@ from timelapse.worker import ChunkJob, ChunkResult, check_nvidia, render_chunk
 # CQP on Intel/NVIDIA, CRF on Pi/CPU. av1_vaapi uses the 0-255 q_idx scale; 90 lands close
 # to HEVC at 22 in size.
 DEFAULT_QUALITY = {"hevc": 22, "h264": 20, "av1": 90}
+DEFAULT_JOBS = {"nvidia": 3, "intel": 2, "rpi": 1, "cpu": 1}
 MODES = ("auto", "keyframes", "exact")
 
 
@@ -65,7 +67,7 @@ class Plan:
 
     @property
     def devices(self) -> list[str]:
-        return self.backend.devices
+        return self.backend.devices[: len(self.chunks)]
 
     @property
     def frames(self) -> int:
@@ -75,7 +77,8 @@ class Plan:
         return f"GPU {device}" if self.backend.name == "nvidia" else Path(device).name
 
     def device_for(self, chunk: Chunk) -> str:
-        return self.devices[chunk.index % len(self.devices)]
+        devices = self.backend.devices
+        return devices[chunk.index % len(devices)]
 
 
 def make_plan(
@@ -99,16 +102,39 @@ def make_plan(
     times = sample_times(info.start + settings.start, info.start + end, step)
     quality = settings.quality if settings.quality is not None else DEFAULT_QUALITY[settings.codec]
 
-    def check(device: str, candidate: Backend) -> str | None:
-        if not 0 <= quality <= 51:
-            return None  # Validate against the selected backend before opening any codecs.
-        count = min(settings.jobs_per_gpu or 1, len(times))
-        return check_nvidia(device, count, source, candidate, size, fps, quality)
+    def check(candidate: Backend) -> dict[str, str]:
+        # Recompute the round-robin allocation after dropping a busy GPU. The
+        # remaining cards may now need extra sessions for a short recording.
+        failures = {}
+        remaining = candidate.devices.copy()
+        while remaining:
+            total = min(len(times), len(remaining) * (settings.jobs_per_gpu or DEFAULT_JOBS[candidate.name]))
+            per_card, extra = divmod(total, len(remaining))
+            with ExitStack() as sessions:
+                for index, device in enumerate(remaining):
+                    if index >= total and not devices:
+                        continue
+                    # Even a named device with no chunk must be usable.
+                    count = max(1, per_card + (index < extra))
+                    if error := check_nvidia(device, count, source, candidate, size, fps, quality, sessions):
+                        failures[device] = error
+                        remaining = [d for d in remaining if d != device]
+                        break
+                else:
+                    break
+        return failures
 
     backend = select_backend(
-        settings.backend, devices, info, settings.codec, settings.require_hardware, None if dry_run else check
+        settings.backend,
+        devices,
+        info,
+        settings.codec,
+        settings.require_hardware,
+        None if dry_run or not 0 <= quality <= 51 else check,
+        scaling=size != source_size,
+        dry_run=dry_run,
     )
-    jobs = settings.jobs_per_gpu or (2 if backend.name == "intel" else 1)
+    jobs = settings.jobs_per_gpu or DEFAULT_JOBS[backend.name]
     if backend.name != "intel" and not 0 <= quality <= 51:
         raise TimelapseError(f"{backend.name} encoder quality must be between 0 and 51")
     return Plan(
@@ -139,7 +165,8 @@ def run_plan(
     on_progress: Callable[[dict[int, int]], None] | None = None,
     on_warning: Callable[[str], None] | None = None,
 ) -> list[ChunkResult]:
-    plan.backend.check(plan.size != Size(plan.info.width, plan.info.height))
+    if plan.backend.name != "intel":
+        plan.backend.check(plan.size != Size(plan.info.width, plan.info.height))
     output = plan.output.resolve()
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".timelapse-", delete=not keep_temp) as tmp:
         jobs = [

@@ -135,11 +135,14 @@ class Backend:
         return partial(VideoReformatter().reformat, width=size.width, height=size.height, format="yuv420p")
 
 
-def decoder_context(stream, device: str, decoder: str):
+def decoder_context(stream, device: str, decoder: str, *, separate_context: bool = False):
     source = stream.codec_context
     hwaccel = None
     if decoder in ("vaapi", "cuda"):
-        hwaccel = HWAccel(decoder, device, allow_software_fallback=False, is_hw_owned=True)
+        # PyAV normally uses one primary CUDA context per process. Model separate
+        # worker contexts when probing multiple sessions in the parent.
+        options = {"primary_ctx": "0"} if separate_context else None
+        hwaccel = HWAccel(decoder, device, allow_software_fallback=False, is_hw_owned=True, options=options)
     elif decoder == "drm":
         # Pi FFmpeg discovers the media/video pair itself. PyAV transfers DRM frames to RAM.
         hwaccel = HWAccel("drm", allow_software_fallback=False)
@@ -168,7 +171,7 @@ def _nvidia_backend(
     devices: list[str] | None,
     info: VideoInfo,
     output: str,
-    check: Callable[[str, Backend], str | None] | None,
+    check: Callable[[Backend], dict[str, str]] | None,
 ) -> Backend | None:
     visible = nvidia.discover()
     if not visible:
@@ -182,15 +185,12 @@ def _nvidia_backend(
     backend = Backend("nvidia", devices or list(visible), "cuda", nvidia.ENCODERS[output])
     if check is None:
         return backend
-    usable, errors = [], []
-    for device in backend.devices:
-        if error := check(device, backend):
-            errors.append(f"NVIDIA GPU {device} ({visible[device]}): {error}")
-        else:
-            usable.append(device)
-    if errors and (devices or not usable):
-        raise TimelapseError(". ".join(errors))
-    return replace(backend, devices=usable, warning=". ".join(errors) or None)
+    failures = check(backend)
+    usable = [d for d in backend.devices if d not in failures]
+    warning = ". ".join(f"NVIDIA GPU {d} ({visible[d]}): {error}" for d, error in failures.items())
+    if failures and (devices or not usable):
+        raise TimelapseError(warning)
+    return replace(backend, devices=usable, warning=warning or None)
 
 
 def select_backend(
@@ -199,7 +199,10 @@ def select_backend(
     info: VideoInfo,
     output: str,
     require_hardware: bool,
-    check_cuda: Callable[[str, Backend], str | None] | None = None,
+    check_cuda: Callable[[Backend], dict[str, str]] | None = None,
+    *,
+    scaling: bool = False,
+    dry_run: bool = False,
 ) -> Backend:
     if devices:
         selected = _device_backend(devices)
@@ -225,7 +228,17 @@ def select_backend(
         devices = devices or discover_intel_gpus()
         if not devices:
             raise TimelapseError("no Intel GPU render nodes found, pass --device or check /dev/dri")
-        return Backend(name, devices, "vaapi", ENCODERS[output], warning)
+        candidate = Backend(name, devices, "vaapi", ENCODERS[output], warning)
+        if dry_run:
+            return candidate
+        try:
+            candidate.check(scaling)
+            return candidate
+        except TimelapseError as exc:
+            if not automatic:
+                raise
+            warning = f"{warning}. {exc}" if warning else str(exc)
+            name = "rpi" if is_pi() else "cpu"
     if name not in ("cpu", "rpi"):
         raise TimelapseError(f"unknown backend {name!r}")
     if output not in SOFTWARE_ENCODERS:
@@ -234,11 +247,7 @@ def select_backend(
     if name == "rpi":
         reason = drm_unavailable(info)
     elif automatic:
-        reason = (
-            "no Intel GPU or Raspberry Pi detected"
-            if warning
-            else "no NVIDIA, Intel or Raspberry Pi hardware detected"
-        )
+        reason = "no usable NVIDIA, Intel or Raspberry Pi hardware"
     else:
         reason = "CPU uses software decoding"
     if reason is None:
