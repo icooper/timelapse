@@ -4,16 +4,44 @@ Notes for coding agents. README.md is the user's documentation. This file covers
 
 ## What this is
 
-`timelapse` is a Python 3.14 CLI (Typer and Rich) that turns long 4K camera recordings into time-lapses using PyAV. Intel Arc uses VA-API throughout, Raspberry Pi 5/CM5 uses the HEVC decoder with software scaling and encoding, and CPU uses software throughout.
+`timelapse` is a Python 3.14 CLI (Typer and Rich) that turns long 4K camera recordings into time-lapses using PyAV. NVIDIA uses NVDEC, CUDA and NVENC, Intel Arc uses VA-API throughout, Raspberry Pi 5/CM5 uses the HEVC decoder with software scaling and encoding, and CPU uses software throughout.
 
 The pipeline:
 1. `probe` reads the video's properties.
 2. `make_plan` resolves the backend per input and lays out the sample grid and chunks.
-3. A process pool runs up to two workers per Intel GPU by default, or one total on Pi/CPU.
+3. A process pool runs three workers per NVIDIA GPU, two per Intel GPU or one total on Pi/CPU by default.
 4. Each worker runs `FramePicker` → optional backend scaler → encoder → an MP4 segment.
 5. `concat_segments` remuxes the segments into the output, without re-encoding.
 
 The module table is in README.md under Layout.
+
+## NVIDIA
+
+Automatic order is NVIDIA, Intel, Pi, CPU. Use the Linux amd64 NVIDIA Compose services with the NVIDIA Container Toolkit. Rebuild after edits. Use `sudo docker` on hosts that require it.
+
+```bash
+docker compose build test-nvidia timelapse-nvidia
+docker compose run --rm test-nvidia -q -W error::DeprecationWarning
+docker compose run --rm timelapse-nvidia recording.mp4 --backend nvidia --device 0 --scale 1920x1080
+```
+
+- `TEST_NVIDIA=1` in the test image requires functioning GPUs. Tests explicitly exercise every visible card. The Intel `gpu` marker and NVIDIA `nvidia` marker are separate.
+- Use CUDA ordinals from the driver API, which honor container visibility and CUDA ordering. Keep decoder and encoder on the same device. CUDA primary contexts, hardware-owned frames and `pix_fmt="cuda"` let NVENC adopt the first frame's context. Use spawn for CUDA workers. Never fork a live CUDA context.
+- Preflight in `make_plan` opens real concurrent codec sessions before chunk assignment. Auto skips cards that fail, explicit indices must all work. Dry runs skip preflight. Never retry a failed NVIDIA segment with another encoder.
+- Keep the NVIDIA build on glibc. Header tag n12.1.14.0 matches NVENC API 12.1 on driver 535.216.03. Keep the PyAV build cache separate from Intel. The LLVM-built `scale_cuda` kernel needs a writable CUDA cache so preflight and workers can share the JIT result even when the container user has no home.
+- The shared ctypes bridge supports VA-API and CUDA. Recheck its offsets and run both hardware suites after ABI changes.
+
+### NVIDIA benchmarks
+
+Use a two-GPU host with both cards idle and in the same order in CUDA and nvidia-smi. Mount the source read-only. The NVIDIA reference is the 20 fps 24-hour recording (5,762 samples at 300×), distinct from the Intel recording below. Store temporary segments and outputs in the container.
+
+```bash
+docker run --rm --gpus all -e NVIDIA_DRIVER_CAPABILITIES=compute,video,utility \
+  -v "$PWD/benchmarks/nvidia.py":/bench.py:ro -v "$VIDEO":/data/input.mp4:ro \
+  --entrypoint /opt/venv/bin/python timelapse:nvidia /bench.py input.mp4 --suite scaling
+```
+
+Set `VIDEO` to an absolute path. `short` runs the first hour, `scaling` compares worker counts on the entire input, `single` measures the default on GPU 0 alone, and `full` runs all 96 combinations. Each case warms up once then reports medians of three runs. Wall time covers `run_plan` including spawn and remux. Profiled picker, scaler and encoder times sum across workers. GPU metrics are peaks sampled every 250 ms. CUDA work is asynchronous, so stage timings include any wait at that Python call.
 
 ## Raspberry Pi and CPU
 
