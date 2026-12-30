@@ -115,7 +115,7 @@ def describe(plan: Plan) -> None:
         console.print(f"⚠️  {backend.warning}", markup=False)
     scaler = "none"
     if plan.size != Size(info.width, info.height):
-        scaler = "scale_vaapi" if backend.name == "intel" else "swscale"
+        scaler = {"intel": "scale_vaapi", "nvidia": "scale_cuda"}.get(backend.name, "swscale")
     console.print(
         f"🎥 {backend.name} backend • decode {info.codec} ({backend.decoder}) "
         f"• scale {scaler} • encode {backend.encoder}"
@@ -135,7 +135,7 @@ def describe(plan: Plan) -> None:
     else:
         mode = "exact (nearest frame, decoding forward from the keyframe before it)"
     console.print(f"🔑 {kf_text} → {mode}")
-    devices = ", ".join(Path(d).name for d in plan.devices)
+    devices = ", ".join(plan.device_label(d) for d in plan.devices)
     console.print(
         f"🧩 1 frame per {step:.4g}s of source → {plan.frames} frames, "
         f"{float(plan.frames / plan.fps):.1f}s at {float(plan.fps):.4g} fps, "
@@ -148,7 +148,7 @@ def show_chunks(plan: Plan) -> None:
     for chunk in plan.chunks:
         table.add_row(
             str(chunk.index),
-            Path(plan.device_for(chunk)).name,
+            plan.device_label(plan.device_for(chunk)),
             f"{chunk.targets[0]:.1f}s",
             f"{chunk.targets[-1]:.1f}s",
             str(chunk.frames),
@@ -169,7 +169,7 @@ def render(plan: Plan, keep_temp: bool) -> None:
         tasks = {}
         for device in plan.devices:
             total = sum(c.frames for c in plan.chunks if plan.device_for(c) == device)
-            tasks[device] = progress.add_task(Path(device).name, total=total)
+            tasks[device] = progress.add_task(plan.device_label(device), total=total)
         overall = progress.add_task("total", total=plan.frames)
 
         def update(done: dict[int, int]) -> None:
@@ -220,17 +220,18 @@ def timelapse(
     codec: Annotated[Codec, typer.Option(help="Output codec.")] = Codec.hevc,
     quality: Annotated[
         int | None,
-        typer.Option(help="CQP (Intel) or CRF, lower is better (default: hevc 22, h264 20, av1 90)."),
+        typer.Option(help="CQP (Intel/NVIDIA) or CRF, lower is better (default: hevc 22, h264 20, av1 90)."),
     ] = None,
     device: Annotated[
-        list[str] | None, typer.Option(help="Render node to use, repeatable (default: all Intel GPUs).")
+        list[str] | None,
+        typer.Option(help="NVIDIA index or Intel render node, repeatable (default: all usable GPUs)."),
     ] = None,
     backend: Annotated[BackendName, typer.Option(help="Processing backend.")] = BackendName.auto,
     require_hardware: Annotated[
         bool, typer.Option("--require-hardware", help="Fail if hardware decoding is unavailable.")
     ] = False,
     jobs_per_gpu: Annotated[
-        int | None, typer.Option(min=1, help="Workers per device (Intel 2, Pi/CPU 1).")
+        int | None, typer.Option(min=1, help="Workers per device (Intel 2, NVIDIA/Pi/CPU 1).")
     ] = None,
     exact: Annotated[bool, typer.Option("--exact", help="Always pick the exact nearest frame.")] = False,
     keyframes: Annotated[
@@ -241,7 +242,7 @@ def timelapse(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the plan without rendering.")] = False,
     keep_temp: Annotated[bool, typer.Option("--keep-temp", help="Keep the per-chunk segment files.")] = False,
 ) -> None:
-    """Turn long videos into time-lapses on Intel GPUs, Raspberry Pi or CPU."""
+    """Turn long videos into time-lapses on NVIDIA or Intel GPUs, Raspberry Pi or CPU."""
     if output is not None and len(inputs) > 1:
         raise typer.BadParameter("--output only works with a single input")
     if exact and keyframes:
@@ -268,7 +269,7 @@ def timelapse(
                 raise TimelapseError(f"{target} would overwrite an input. Choose a different output path")
             check_writable(target)
         for source, target in zip(inputs, outputs, strict=True):
-            plan = make_plan(source, target, settings, device)
+            plan = make_plan(source, target, settings, device, dry_run=dry_run)
             describe(plan)
             if dry_run:
                 show_chunks(plan)

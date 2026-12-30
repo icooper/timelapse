@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import io
 import time
 from collections.abc import Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
@@ -61,6 +63,7 @@ class Decoder:
     """
 
     def __init__(self, stream, device: str, decoder: str = "vaapi"):
+        self.cuda = decoder == "cuda"
         self.drm = decoder == "drm"
         try:
             self.context = decoder_context(stream, device, decoder)
@@ -100,6 +103,8 @@ class Decoder:
             if self.drm:
                 raise DrmError(str(exc)) from exc
             raise
+        if self.cuda and any(f.format.name != "cuda" for f in frames):
+            raise RuntimeError("NVDEC returned a software frame, check CUDA decoder support")
         # Frames still held for reordering from before a seek. Seeks that don't
         # flush go forward, so all of them come before the new run.
         return [f for f in frames if self._start is None or f.pts >= self._start]
@@ -181,6 +186,40 @@ class FramePicker:
         if before is None:
             raise self.decoder.missing_frame(t)
         return before
+
+
+def check_nvidia(
+    device: str, jobs: int, source: Path, backend: Backend, size: Size, fps: Fraction, quality: int
+) -> str | None:
+    """Exercise the requested CUDA path, keeping concurrent sessions alive on this card."""
+    if not av.__version__.startswith("18.1.") or backend.encoder not in av.codecs_available:
+        return f"NVIDIA needs PyAV 18.1 with {backend.encoder}, use the NVIDIA container"
+    try:
+        with av.open(str(source)) as video, ExitStack() as stack:
+            stream = video.streams.video[0]
+            scaling = size != Size(stream.width, stream.height)
+            if scaling and "scale_cuda" not in av.filter.filters_available:
+                return "PyAV lacks scale_cuda, use the NVIDIA container"
+            sessions = []
+            for _ in range(jobs):
+                decoder = Decoder(stream, device, "cuda")
+                picker = FramePicker(video, stream, decoder, keyframes_only=True, seek_ahead=0)
+                frame = picker.pick(float((stream.start_time or 0) * stream.time_base))
+                scaler = backend.scaler(size) if scaling else None
+                if scaler:
+                    frame = scaler(frame)
+                segment = stack.enter_context(av.open(io.BytesIO(), "w", format="mp4"))
+                encoder = backend.create_encoder(segment, device, fps, quality)
+                encoder.width, encoder.height = size.width, size.height
+                frame.pts, frame.time_base = 0, 1 / fps
+                frame.pict_type = PictureType.NONE
+                segment.mux(encoder.encode(frame))
+                sessions.append((decoder, scaler, encoder, segment))
+            for _, _, encoder, segment in sessions:
+                segment.mux(encoder.encode(None))
+    except (av.FFmpegError, RuntimeError, ValueError, MemoryError) as exc:
+        return f"{exc}. Check GPU memory, video driver access and --jobs-per-gpu"
+    return None
 
 
 def render_chunk(job: ChunkJob, progress: ProgressSink | None = None) -> ChunkResult:
