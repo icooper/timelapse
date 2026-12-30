@@ -1,4 +1,4 @@
-"""Plan a time-lapse and run its chunks in parallel across the GPUs."""
+"""Plan a time-lapse and run its chunks in parallel on the selected backend."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from fractions import Fraction
 from multiprocessing import Manager
 from pathlib import Path
 
+from timelapse.backend import Backend, select_backend
 from timelapse.concat import concat_segments
 from timelapse.errors import TimelapseError
 from timelapse.probe import VideoInfo, keyframe_stats, probe
@@ -23,10 +24,10 @@ from timelapse.sampling import (
     sample_interval,
     sample_times,
 )
-from timelapse.scale import Size, scaled_size
+from timelapse.size import Size, scaled_size
 from timelapse.worker import ChunkJob, ChunkResult, render_chunk
 
-# CQP quality per codec. av1_vaapi uses the 0-255 q_idx scale; 90 lands close
+# CQP on Intel, CRF on Pi/CPU. av1_vaapi uses the 0-255 q_idx scale; 90 lands close
 # to HEVC at 22 in size.
 DEFAULT_QUALITY = {"hevc": 22, "h264": 20, "av1": 90}
 MODES = ("auto", "keyframes", "exact")
@@ -39,7 +40,9 @@ class Settings:
     scale: Size | None = None  # None keeps the input's size; -1 on one side keeps its aspect ratio
     codec: str = "hevc"
     quality: int | None = None
-    jobs_per_gpu: int = 2
+    jobs_per_gpu: int | None = None
+    backend: str = "auto"
+    require_hardware: bool = False
     mode: str = "auto"
     start: float = 0.0
     end: float | None = None
@@ -58,7 +61,11 @@ class Plan:
     codec: str
     quality: int
     chunks: list[Chunk]
-    devices: list[str]
+    backend: Backend
+
+    @property
+    def devices(self) -> list[str]:
+        return self.backend.devices
 
     @property
     def frames(self) -> int:
@@ -68,12 +75,14 @@ class Plan:
         return self.devices[chunk.index % len(self.devices)]
 
 
-def make_plan(source: Path, output: Path, settings: Settings, devices: list[str]) -> Plan:
+def make_plan(source: Path, output: Path, settings: Settings, devices: list[str] | None = None) -> Plan:
     if settings.mode not in MODES:
         raise TimelapseError(f"unknown mode {settings.mode!r}")
-    if not devices:
-        raise TimelapseError("no GPU devices to run on")
     info = probe(source)
+    backend = select_backend(settings.backend, devices, info, settings.codec, settings.require_hardware)
+    jobs = settings.jobs_per_gpu or (2 if backend.name == "intel" else 1)
+    if backend.name != "intel" and settings.quality is not None and not 0 <= settings.quality <= 51:
+        raise TimelapseError("software encoder quality must be between 0 and 51")
     end = info.duration if settings.end is None else min(settings.end, info.duration)
     if not 0 <= settings.start < end:
         raise TimelapseError(f"invalid range {settings.start:g}-{end:g}s (duration {info.duration:.1f}s)")
@@ -98,8 +107,8 @@ def make_plan(source: Path, output: Path, settings: Settings, devices: list[str]
         keyframes_only=keyframes_only,
         codec=settings.codec,
         quality=settings.quality if settings.quality is not None else DEFAULT_QUALITY[settings.codec],
-        chunks=plan_chunks(times, len(devices) * settings.jobs_per_gpu),
-        devices=devices,
+        chunks=plan_chunks(times, len(backend.devices) * jobs),
+        backend=backend,
     )
 
 
@@ -113,7 +122,9 @@ def run_plan(
     *,
     keep_temp: bool = False,
     on_progress: Callable[[dict[int, int]], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> list[ChunkResult]:
+    plan.backend.check(plan.size != Size(plan.info.width, plan.info.height))
     output = plan.output.resolve()
     with tempfile.TemporaryDirectory(dir=output.parent, prefix=".timelapse-", delete=not keep_temp) as tmp:
         jobs = [
@@ -124,14 +135,14 @@ def run_plan(
                 segment=Path(tmp) / f"seg_{chunk.index:03d}.mp4",
                 fps=plan.fps,
                 size=plan.size,
-                codec=plan.codec,
+                backend=plan.backend,
                 quality=plan.quality,
                 keyframes_only=plan.keyframes_only,
                 seek_ahead=seek_ahead(plan.keyframes),
             )
             for chunk in plan.chunks
         ]
-        results = run_jobs(jobs, on_progress)
+        results = run_jobs(jobs, on_progress, on_warning)
         frames = concat_segments([job.segment for job in jobs], output, plan.fps, plan.codec)
         if frames != plan.frames:
             raise TimelapseError(f"expected {plan.frames} frames but wrote {frames}")
@@ -139,7 +150,9 @@ def run_plan(
 
 
 def run_jobs(
-    jobs: list[ChunkJob], on_progress: Callable[[dict[int, int]], None] | None = None
+    jobs: list[ChunkJob],
+    on_progress: Callable[[dict[int, int]], None] | None = None,
+    on_warning: Callable[[str], None] | None = None,
 ) -> list[ChunkResult]:
     """Render chunks in worker processes, reporting frames done per chunk."""
     done = {job.chunk.index: 0 for job in jobs}
@@ -147,8 +160,13 @@ def run_jobs(
     def drain(updates, timeout: float) -> None:
         try:
             while True:
-                index, count = updates.get(timeout=timeout)
-                done[index] = count
+                index, update = updates.get(timeout=timeout)
+                if isinstance(update, str):
+                    done[index] = 0
+                    if on_warning:
+                        on_warning(update)
+                else:
+                    done[index] = update
                 timeout = 0
         except queue.Empty:
             pass
@@ -156,11 +174,12 @@ def run_jobs(
     with Manager() as manager, ProcessPoolExecutor(max_workers=len(jobs)) as pool:
         updates = manager.Queue()
         futures = [pool.submit(render_chunk, job, updates) for job in jobs]
-        while not all(f.done() for f in futures):
+        while True:
             drain(updates, timeout=0.1)
+            finished = [f for f in futures if f.done()]
             if on_progress:
                 on_progress(done)
-            failed = next((f for f in futures if f.done() and f.exception()), None)
+            failed = next((f for f in finished if f.exception()), None)
             if failed:
                 for f in futures:
                     f.cancel()
@@ -168,6 +187,8 @@ def run_jobs(
                 raise TimelapseError(
                     f"chunk {job.chunk.index} on {job.device} failed: {failed.exception()}"
                 ) from failed.exception()
+            if len(finished) == len(futures):
+                break
         drain(updates, timeout=0)
         if on_progress:
             on_progress(done)

@@ -11,7 +11,6 @@ FFmpeg 8, and each pointer is checked against a value PyAV does expose first.
 from __future__ import annotations
 
 import ctypes
-from dataclasses import dataclass
 from fractions import Fraction
 from functools import cache
 from pathlib import Path
@@ -19,6 +18,9 @@ from pathlib import Path
 import av
 from av.filter import Graph
 from av.filter.context import FilterContext
+
+from timelapse.size import Size
+from timelapse.size import scaled_size as scaled_size
 
 POINTER = ctypes.sizeof(ctypes.c_void_p)
 # A Cython object is PyObject_HEAD, a vtable pointer if the class has cdef
@@ -37,29 +39,6 @@ BUFFERSRC_PARAMS_FORMAT, BUFFERSRC_PARAMS_HW_FRAMES_CTX = 0, 40
 PYAV_VERSION = "18.1."
 LIBRARY_MAJORS = {"libavutil": 60, "libavfilter": 11}
 VAAPI = int(av.VideoFormat("vaapi"))
-
-
-@dataclass(frozen=True)
-class Size:
-    width: int
-    height: int
-
-    def __str__(self) -> str:
-        return f"{self.width}x{self.height}"
-
-
-def scaled_size(request: Size, source: Size) -> Size:
-    """The output size for a requested WxH, where -1 on one side keeps the source's aspect ratio."""
-    if request.width == -1:
-        return Size(_even(request.height * source.width / source.height), request.height)
-    if request.height == -1:
-        return Size(request.width, _even(request.width * source.height / source.width))
-    return request
-
-
-def _even(x: float) -> int:
-    # 4:2:0 video needs even dimensions.
-    return max(2, 2 * round(x / 2))
 
 
 def unsupported_reason() -> str | None:

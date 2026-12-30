@@ -21,6 +21,10 @@ def test_scaled_size(request_, size):
     assert scaled_size(request_, Size(3840, 2160)) == size
 
 
+intel_build = pytest.mark.skipif(av.__version__ == "16.1.0", reason="Pi build has no VA-API bridge")
+
+
+@intel_build
 def test_gpu_scaling_supports_the_pinned_pyav():
     assert unsupported_reason() is None
 
@@ -30,6 +34,7 @@ def test_gpu_scaling_refuses_other_pyav_versions(monkeypatch):
     assert "19.0.0" in unsupported_reason()
 
 
+@intel_build
 def test_pinned_offsets_match_pyav_objects():
     # The ctypes bridge reads PyAV's C pointers at fixed offsets; check them on objects we can inspect.
     frame = av.VideoFrame(64, 48, "nv12")
@@ -45,6 +50,7 @@ def test_pinned_offsets_match_pyav_objects():
     assert scale.ctypes.string_at(name).decode() == source.name
 
 
+@intel_build
 def test_bridge_uses_the_libraries_pyav_loaded():
     alloc, _, free = scale._buffersrc_api()
     params = alloc()

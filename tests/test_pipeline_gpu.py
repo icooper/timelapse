@@ -217,3 +217,12 @@ def test_other_containers(videos, tmp_path, gpu_device, suffix, format_name):
     with av.open(str(output)) as container:
         assert format_name in container.format.name
     assert decode_indices(output) == [100 * k for k in range(12)]
+
+
+def test_exact_unscaled_repeats_keep_the_source_clock(videos, tmp_path, gpu_device):
+    output = tmp_path / "repeat.mp4"
+    settings = Settings(speedup=2, fps=Fraction(100), end=0.2, mode="exact", jobs_per_gpu=1)
+    plan = make_plan(videos["gop35"], output, settings, [gpu_device])
+    assert plan.backend.decoder == "vaapi"
+    run_plan(plan)
+    assert decode_indices(output) == [0, 0, 1, 1, 2, 2, 2, 3, 3, 4]

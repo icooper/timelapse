@@ -22,11 +22,11 @@ from rich.progress import (
 from rich.table import Table
 from rich.text import Text
 
+from timelapse.backend import BackendName
 from timelapse.concat import OUTPUT_FORMATS, UNSUPPORTED_CODECS
 from timelapse.errors import TimelapseError
-from timelapse.gpu import ENCODERS, check_device, discover_intel_gpus
 from timelapse.pipeline import Plan, Settings, make_plan, run_plan
-from timelapse.scale import Size, unsupported_reason
+from timelapse.size import Size
 
 console = Console(stderr=True, highlight=False)
 app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
@@ -110,10 +110,20 @@ def describe(plan: Plan) -> None:
         f"🎥 {plan.source.name}: {info.width}x{info.height} {info.codec}, "
         f"{float(info.frame_rate):.4g} fps nominal ({info.avg_fps:.2f} avg), {info.duration:.1f}s"
     )
+    backend = plan.backend
+    if backend.warning:
+        console.print(f"⚠️  {backend.warning}", markup=False)
+    scaler = "none"
+    if plan.size != Size(info.width, info.height):
+        scaler = "scale_vaapi" if backend.name == "intel" else "swscale"
+    console.print(
+        f"🎥 {backend.name} backend • decode {info.codec} ({backend.decoder}) "
+        f"• scale {scaler} • encode {backend.encoder}"
+    )
     if info.avg_fps and step * info.avg_fps < 1:
         console.print("⚠️  sampling faster than the source frame rate, so frames will repeat")
     if plan.size != Size(info.width, info.height):
-        console.print(f"📐 scaling {info.width}x{info.height} → {plan.size} on the GPU")
+        console.print(f"📐 scaling {info.width}x{info.height} → {plan.size}")
         if abs(plan.size.width * info.height / (plan.size.height * info.width) - 1) > 0.01:
             console.print("⚠️  that changes the aspect ratio; use -1 for one side to keep it, e.g. 1920x-1")
     if kf.worst == float("inf"):
@@ -129,7 +139,7 @@ def describe(plan: Plan) -> None:
     console.print(
         f"🧩 1 frame per {step:.4g}s of source → {plan.frames} frames, "
         f"{float(plan.frames / plan.fps):.1f}s at {float(plan.fps):.4g} fps, "
-        f"{len(plan.chunks)} chunks on {devices}"
+        f"{len(plan.chunks)} {'chunk' if len(plan.chunks) == 1 else 'chunks'} on {devices}"
     )
 
 
@@ -168,7 +178,10 @@ def render(plan: Plan, keep_temp: bool) -> None:
                 progress.update(task, completed=completed)
             progress.update(overall, completed=sum(done.values()))
 
-        results = run_plan(plan, keep_temp=keep_temp, on_progress=update)
+        def warn(message: str) -> None:
+            console.print(f"⚠️  {message}", markup=False)
+
+        results = run_plan(plan, keep_temp=keep_temp, on_progress=update, on_warning=warn)
     elapsed = time.perf_counter() - started
     size = plan.output.stat().st_size / 2**20
     decoded = sum(r.decoded for r in results)
@@ -201,17 +214,24 @@ def timelapse(
         typer.Option(
             parser=parse_size,
             metavar="WxH",
-            help="Resize on the GPU, e.g. 1920x1080. -1 on one side keeps the aspect ratio (1920x-1).",
+            help="Resize, e.g. 1920x1080. -1 on one side keeps the aspect ratio (1920x-1).",
         ),
     ] = None,
     codec: Annotated[Codec, typer.Option(help="Output codec.")] = Codec.hevc,
     quality: Annotated[
-        int | None, typer.Option(help="CQP quality, lower is better (default: hevc 22, h264 20, av1 90).")
+        int | None,
+        typer.Option(help="CQP (Intel) or CRF, lower is better (default: hevc 22, h264 20, av1 90)."),
     ] = None,
     device: Annotated[
         list[str] | None, typer.Option(help="Render node to use, repeatable (default: all Intel GPUs).")
     ] = None,
-    jobs_per_gpu: Annotated[int, typer.Option(min=1, help="Parallel chunks per GPU.")] = 2,
+    backend: Annotated[BackendName, typer.Option(help="Processing backend.")] = BackendName.auto,
+    require_hardware: Annotated[
+        bool, typer.Option("--require-hardware", help="Fail if hardware decoding is unavailable.")
+    ] = False,
+    jobs_per_gpu: Annotated[
+        int | None, typer.Option(min=1, help="Workers per device (Intel 2, Pi/CPU 1).")
+    ] = None,
     exact: Annotated[bool, typer.Option("--exact", help="Always pick the exact nearest frame.")] = False,
     keyframes: Annotated[
         bool, typer.Option("--keyframes", help="Always pick the nearest keyframe, even if timing is uneven.")
@@ -221,7 +241,7 @@ def timelapse(
     dry_run: Annotated[bool, typer.Option("--dry-run", help="Show the plan without rendering.")] = False,
     keep_temp: Annotated[bool, typer.Option("--keep-temp", help="Keep the per-chunk segment files.")] = False,
 ) -> None:
-    """Turn long videos into time-lapses on Intel Arc GPUs."""
+    """Turn long videos into time-lapses on Intel GPUs, Raspberry Pi or CPU."""
     if output is not None and len(inputs) > 1:
         raise typer.BadParameter("--output only works with a single input")
     if exact and keyframes:
@@ -233,6 +253,8 @@ def timelapse(
         codec=codec.value,
         quality=quality,
         jobs_per_gpu=jobs_per_gpu,
+        backend=backend.value,
+        require_hardware=require_hardware,
         mode="exact" if exact else "keyframes" if keyframes else "auto",
         start=start,
         end=end,
@@ -242,24 +264,17 @@ def timelapse(
         check_output_codec(target, settings.codec)
     try:
         for target in outputs:
+            if target.exists() and any(target.samefile(source) for source in inputs):
+                raise TimelapseError(f"{target} would overwrite an input. Choose a different output path")
             check_writable(target)
-        devices = device or discover_intel_gpus()
-        if not devices:
-            raise TimelapseError("no Intel GPU render nodes found; pass --device or check /dev/dri")
-        if not dry_run:
-            for d in devices:
-                if error := check_device(d, ENCODERS[settings.codec]):
-                    raise TimelapseError(f"{d} can't encode with {ENCODERS[settings.codec]}: {error}")
-            if scale and (reason := unsupported_reason()):
-                raise TimelapseError(f"--scale: {reason}")
         for source, target in zip(inputs, outputs, strict=True):
-            plan = make_plan(source, target, settings, devices)
+            plan = make_plan(source, target, settings, device)
             describe(plan)
             if dry_run:
                 show_chunks(plan)
             else:
                 render(plan, keep_temp)
-    except TimelapseError as e:
+    except (TimelapseError, OSError) as e:
         console.print(f"[bold red]❌ {e}[/]")
         raise typer.Exit(1) from None
 

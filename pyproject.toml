@@ -1,17 +1,16 @@
 [project]
 name = "timelapse"
 version = "0.1.0"
-description = "Turn long videos into time-lapses on Intel Arc GPUs with PyAV and VA-API"
+description = "Turn long videos into time-lapses on Intel GPUs, Raspberry Pi or CPU with PyAV"
 readme = "README.md"
 authors = [
     { name = "Ian Cooper", email = "icooper@users.noreply.github.com" }
 ]
 requires-python = ">=3.14"
 dependencies = [
-    # PyAV must link against an FFmpeg with VA-API. Its PyPI wheels bundle an FFmpeg
-    # without it, so the container builds PyAV from source (--no-binary-package av).
-    # av 19 needs FFmpeg 9 and Ubuntu 26.04 ships FFmpeg 8.0, so av stays on 18.x.
-    "av==18.1.0",
+    # Linux ARM64 uses the Pi's FFmpeg 7. Intel's scaling bridge requires PyAV 18.1.
+    "av==16.1.0; sys_platform == 'linux' and platform_machine == 'aarch64'",
+    "av==18.1.0; sys_platform != 'linux' or platform_machine != 'aarch64'",
     "rich>=15.0.0",
     "typer>=0.27.3",
 ]
@@ -32,7 +31,10 @@ dev = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["gpu: needs an Intel GPU and a VA-API-enabled PyAV (run inside the container)"]
+markers = [
+    "rpi: needs the Pi HEVC decoder and a DRM-enabled PyAV",
+    "gpu: needs an Intel GPU and a VA-API-enabled PyAV (run inside the container)",
+]
 
 [tool.ruff]
 line-length = 110
